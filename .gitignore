@@ -1,0 +1,11 @@
+# 빌드 결과
+/build/
+/out/
+
+# 편집기
+.vs/
+.vscode/
+*.user
+
+# Claude Code 개인 설정
+.claude/
