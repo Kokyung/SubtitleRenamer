@@ -21,7 +21,7 @@ namespace {
 enum Id : int {
     IdAddFiles = 100, IdAddFolder, IdClear, IdList, IdVideoLabel, IdVideo, IdAuto, IdOrder,
     IdLang, IdMove, IdCopy, IdStatus, IdUndo, IdRun, IdVideoList,
-    IdSyncLabel, IdSyncM1000, IdSyncM100, IdSyncP100, IdSyncP1000, IdSyncReset, IdSyncSave,
+    IdSyncLabel, IdSyncM1000, IdSyncM100, IdSyncM50, IdSyncP50, IdSyncP100, IdSyncP1000, IdSyncReset, IdSyncSave,
     IdBaseLabel, IdBase,
     IdTagLabel, IdTag,
     IdLast = IdTag
@@ -157,7 +157,7 @@ std::wstring syncText(const core::Subtitle& s) {
     if (!core::canShift(s.path)) return L"미지원";
     if (!s.shiftMs) return L"0";
     wchar_t buf[32];
-    swprintf_s(buf, L"%+.1f초", s.shiftMs / 1000.0);
+    swprintf_s(buf, L"%+.2f초", s.shiftMs / 1000.0);
     return buf;
 }
 
@@ -666,6 +666,8 @@ void create(HWND wnd) {
     make(L"STATIC", L"", label, IdSyncLabel);
     make(L"BUTTON", L"-1초", button, IdSyncM1000);
     make(L"BUTTON", L"-100ms", button, IdSyncM100);
+    make(L"BUTTON", L"-50ms", button, IdSyncM50);
+    make(L"BUTTON", L"+50ms", button, IdSyncP50);
     make(L"BUTTON", L"+100ms", button, IdSyncP100);
     make(L"BUTTON", L"+1초", button, IdSyncP1000);
     make(L"BUTTON", L"초기화", button, IdSyncReset);
@@ -725,6 +727,8 @@ void command(int id, int code) {
     case IdUndo: undo(); break;
     case IdSyncM1000: nudgeSync(-1000); break;
     case IdSyncM100: nudgeSync(-100); break;
+    case IdSyncM50: nudgeSync(-50); break;
+    case IdSyncP50: nudgeSync(50); break;
     case IdSyncP100: nudgeSync(100); break;
     case IdSyncP1000: nudgeSync(1000); break;
     case IdSyncReset: nudgeSync(0); break;
