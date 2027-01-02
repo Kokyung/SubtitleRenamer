@@ -54,6 +54,11 @@ static void testParse() {
     EP(L"Title OVA 2.mkv", -1, 20, Kind::Ova);
     EP(L"Title SP1.mkv", -1, 10, Kind::Special);
     EP(L"D:/v/Season 3/04.mkv", 3, 40);
+    EP(L"D:/v/Season 3/Subs/04.srt", 3, 40);
+    EP(L"D:/v/Season 2/Subtitles/kor/04.srt", 2, 40);
+    EP(L"Show05.1080p.AV1.mkv", -1, 50);
+    EP(L"Show06.2160p.VP9.mkv", -1, 60);
+    CHECK(!one(L"Movie.2024.1080p.AV1.mkv"));
     EP(L"제목 \uFF10\uFF15.smi", -1, 50);
     CHECK(!one(L"Movie.2019.1080p.x264.mkv"));
 
@@ -83,6 +88,22 @@ static void testMatch() {
     CHECK(r[0].video == 0);
     r = match({L"A/Show OVA 1.mkv", L"A/Show - 01.mkv"}, {L"A/쇼 1화.srt"});
     CHECK(r[0].video == 1);
+
+    // Season X/Subs 하위 폴더 구조와 NFD/NFC 한글 파일명 매칭
+    r = match({L"Show/Season 1/01.mkv", L"Show/Season 2/01.mkv"},
+              {L"Show/Season 1/Subs/01.srt", L"Show/Season 2/Subs/01.srt"});
+    CHECK(r[0].video == 0 && r[1].video == 1);
+    // 자막용이 아닌 상위 폴더 이름은 시즌으로 보지 않는다.
+    r = match({L"E:/Video/Show S02E01.mkv", L"E:/Video/Show S02E02.mkv"},
+              {L"D:/S1/work/sub/a 01.srt", L"D:/S1/work/sub/a 02.srt"});
+    CHECK(r[0].video == 0 && r[1].video == 1);
+    // 하나씩만 있어도 시즌을 둘 다 알고 서로 다르면 짝짓지 않는다.
+    r = match({L"Show/Season 1/01.mkv"}, {L"Show/Season 2/Subs/01.srt"});
+    CHECK(r[0].video == -1);
+    r = match({L"Show/Season 1/01.mkv"}, {L"Show/Season 1/Subs/01.srt"});
+    CHECK(r[0].video == 0);
+    r = match({L"A/\u1112\u1161\u11AB\u1100\u1173\u11AF.mkv"}, {L"A/한글.srt"});
+    CHECK(r[0].video == 0);
 
     std::vector<fs::path> v = {L"A/b10.mkv", L"A/b2.mkv"};
     std::vector<Subtitle> s(2);
@@ -143,12 +164,84 @@ static void testFiles() {
     put(d / L"c2.srt", "edited");
     u = undo(ops);
     CHECK(u[0].ok && !u[1].ok && !fs::exists(d / L"c1.srt") && get(d / L"c2.srt") == "edited");
+    // 원본만 고쳤으면 건드리지 않은 복사본은 지운다.
+    ops = {{d / L"a.ko.srt", d / L"c3.srt", true}};
+    execute(ops);
+    put(d / L"a.ko.srt", "a changed");
+    CHECK(undo(ops)[0].ok && !fs::exists(d / L"c3.srt") && get(d / L"a.ko.srt") == "a changed");
+    put(d / L"a.ko.srt", "a");
+
+    // 이름 변경 되돌리기: 같은 파일이면 내용을 고쳤어도 되돌리고, 다른 파일로 바뀌었으면 되돌리지 않는다.
+    put(d / L"r1.srt", "r1");
+    ops = {{d / L"r1.srt", d / L"r2.srt"}};
+    execute(ops);
+    put(d / L"r2.srt", "r1 edited"); // 같은 파일을 고침
+    u = undo(ops);
+    CHECK(u[0].ok && get(d / L"r1.srt") == "r1 edited" && !fs::exists(d / L"r2.srt"));
+    ops = {{d / L"r1.srt", d / L"r2.srt"}};
+    execute(ops);
+    fs::remove(d / L"r2.srt");
+    put(d / L"r2.srt", "other"); // 다른 파일로 바뀜
+    u = undo(ops);
+    CHECK(!u[0].ok && !u[0].error.empty() && get(d / L"r2.srt") == "other" && !fs::exists(d / L"r1.srt"));
 
     // 대소문자만 다른 경우
     put(d / L"v3.srt", "3");
     ops = {{d / L"v3.srt", d / L"V3.srt"}};
     execute(ops);
     CHECK(ops[0].ok && get(d / L"V3.srt") == "3");
+
+    // 체인 이름 변경 (A -> B, B -> C) 및 되돌리기
+    put(d / L"chA.srt", "A");
+    put(d / L"chB.srt", "B");
+    ops = {{d / L"chA.srt", d / L"chB.srt"}, {d / L"chB.srt", d / L"chC.srt"}};
+    execute(ops);
+    CHECK(ops[0].ok && ops[1].ok && !fs::exists(d / L"chA.srt") && get(d / L"chB.srt") == "A" && get(d / L"chC.srt") == "B");
+    u = undo(ops);
+    CHECK(u.size() == 2 && u[0].ok && u[1].ok && get(d / L"chA.srt") == "A" && get(d / L"chB.srt") == "B" && !fs::exists(d / L"chC.srt"));
+    fs::remove_all(d);
+}
+
+static void testCollect() {
+    const auto d = fs::temp_directory_path() / (L"subcol-test-" + std::to_wstring(GetCurrentProcessId()));
+    fs::create_directories(d / L"sub" / L"deep");
+    put(d / L"a.mkv", "v");
+    put(d / L"note.txt", "x");
+    put(d / L"sub" / L"deep" / L"a.srt", "s");
+    // 상위 폴더를 가리키는 정션이 있어도 반복해서 들어가지 않는다.
+    for (const wchar_t* name : {L"loop1", L"loop2"})
+        CHECK(_wsystem((L"mklink /J \"" + (d / name).wstring() + L"\" \"" + d.wstring() + L"\" >nul").c_str()) == 0);
+    CHECK(collectMedia(d).size() == 2);
+    CHECK(collectMedia(d / L"a.mkv").size() == 1 && collectMedia(d / L"note.txt").empty());
+    for (const wchar_t* name : {L"loop1", L"loop2"}) RemoveDirectoryW((d / name).c_str());
+    fs::remove_all(d);
+}
+
+static void testUndoRemaining() {
+    const auto d = fs::temp_directory_path() / (L"subrem-test-" + std::to_wstring(GetCurrentProcessId()));
+    fs::create_directories(d);
+    put(d / L"a.srt", "a");
+    put(d / L"b.srt", "b");
+    std::vector<Op> ops = {{d / L"a.srt", d / L"a2.srt"}, {d / L"b.srt", d / L"b2.srt", true}};
+    execute(ops);
+    put(d / L"a.srt", "blocker"); // 원래 이름이 막혀 있어 되돌리기 실패
+    auto left = undoRemaining(ops, undo(ops));
+    CHECK(left.size() == 1 && left[0].from == d / L"a.srt" && !fs::exists(d / L"b2.srt"));
+    fs::remove(d / L"a.srt");
+    left = undoRemaining(left, undo(left)); // 원인을 없애고 다시 시도하면 성공
+    CHECK(left.empty() && get(d / L"a.srt") == "a");
+
+    const std::string text = "00:00:01,000 --> 00:00:02,000";
+    std::vector<SyncEdit> e(2);
+    for (int i = 0; i < 2; ++i) {
+        e[i].path = d / (i ? L"b.srt" : L"a.srt");
+        e[i].ms = 100;
+        put(e[i].path, text.c_str());
+    }
+    applySync(e);
+    put(d / L"a.srt", "edited");
+    const auto rest = undoRemaining(e, undoSync(e));
+    CHECK(rest.size() == 1 && rest[0].path == d / L"a.srt" && get(d / L"b.srt") == text);
     fs::remove_all(d);
 }
 
@@ -165,6 +258,8 @@ static void testAddLanguage() {
     CHECK(target(L"a.en.srt", true, L".ko") == L"V1.en.srt");
     CHECK(target(L"a.en.srt", false, L".ko") == L"V1.ko.srt");
     CHECK(target(L"a.forced.srt", true, L".ko") == L"V1.ko.forced.srt");
+    CHECK(target(L"a.hi.srt", true, L".ko") == L"V1.hi.srt"); // 힌디어
+    CHECK(target(L"a.en.hi.srt", true, L".ko") == L"V1.en.hi.srt");
     CHECK(target(L"V1.ko.srt", true, L".ko") == L"V1.ko.srt"); // 다시 실행해도 중복되지 않음
 }
 
@@ -210,13 +305,31 @@ static void testSync() {
     CHECK(r.data == "00:00:00,000 --> 00:00:01,900" && r.clamped == 1 && r.count == 2);
     CHECK(shift(L"a.vtt", "59:59.950 --> 01:00:01.000 align:start\nA<00:59.000>b", 100) ==
           "01:00:00.050 --> 01:00:01.100 align:start\nA<00:59.100>b");
-    CHECK(shift(L"a.ass", "Dialogue: 0,0:00:01.95,0:00:03.00,Default,,0,0,0,,0:00:01.00, x", 100) ==
-          "Dialogue: 0,0:00:02.05,0:00:03.10,Default,,0,0,0,,0:00:01.00, x");
-    // CP949 바이트와 대소문자, 따옴표를 그대로 유지
-    CHECK(shift(L"a.smi", "<SYNC Start=1000><P Class=KRCC>\xC0\xDA\xB8\xB7\n<sync start=\"2000\" end=\"3000\">", -100) ==
-          "<SYNC Start=900><P Class=KRCC>\xC0\xDA\xB8\xB7\n<sync start=\"1900\" end=\"2900\">");
+    // VTT 1자리 분이 시간 자리 올림될 때 2자리 분으로 패딩, 소수 1자리에 +50ms 적용 시 3자리로 확장
+    CHECK(shift(L"a.vtt", "9:59.950 --> 10:01.000", 3600000) == "01:09:59.950 --> 01:10:01.000");
+    CHECK(shift(L"a.srt", "00:01:02.3 --> 00:01:03.5", 50) == "00:01:02.350 --> 00:01:03.550");
+    CHECK(shift(L"a.ass", "Dialogue: 0,0:00:01.95,0:00:03.00,Default,,0,0,0,,Dialogue: 0,0:00:01.00,0:00:02.00, x", 100) ==
+          "Dialogue: 0,0:00:02.05,0:00:03.10,Default,,0,0,0,,Dialogue: 0,0:00:01.00,0:00:02.00, x");
+    // CP949 바이트와 대소문자, 따옴표, 속성 순서를 그대로 유지
+    CHECK(shift(L"a.smi", "<SYNC Start=1000><P Class=KRCC>\xC0\xDA\xB8\xB7\n<sync start=\"2000\" end=\"3000\">\n<SYNC id=1 Start=1500>\n<SYNC End=4000 Class=KRCC Start=3000>", -100) ==
+          "<SYNC Start=900><P Class=KRCC>\xC0\xDA\xB8\xB7\n<sync start=\"1900\" end=\"2900\">\n<SYNC id=1 Start=1400>\n<SYNC End=3900 Class=KRCC Start=2900>");
+    // SAMI: 따옴표 안의 글자, 주석, 따옴표 안의 '>'는 건드리지 않는다.
+    CHECK(shift(L"a.smi", "<SYNC title=\"x start=1000\" Start=2000><!-- <SYNC Start=5000> --><SYNC Class='a>b' End=\"300\" Start=3000>", 100) ==
+          "<SYNC title=\"x start=1000\" Start=2100><!-- <SYNC Start=5000> --><SYNC Class='a>b' End=\"400\" Start=3100>");
+    // SRT/VTT: 대사 속 시간 모양 글자와 NOTE 블록은 그대로, 큐의 대사 속 글자별 시간만 옮긴다.
+    CHECK(shift(L"a.srt", "1\r\n00:00:01,000 --> 00:00:02,000\r\nSee 00:00:05,000 --> 00:00:06,000\r\n", 100) ==
+          "1\r\n00:00:01,100 --> 00:00:02,100\r\nSee 00:00:05,000 --> 00:00:06,000\r\n");
+    CHECK(shift(L"a.vtt", "WEBVTT\n\nNOTE 00:00:05.000 --> 00:00:06.000 <00:00:05.500>\n\nid\n00:01.000 --> 00:02.000\nA<00:01.500>b\n\n<00:09.000>", 100) ==
+          "WEBVTT\n\nNOTE 00:00:05.000 --> 00:00:06.000 <00:00:05.500>\n\nid\n00:01.100 --> 00:02.100\nA<00:01.600>b\n\n<00:09.000>");
     CHECK(shift(L"a.idx", "timestamp: 00:00:01:950, filepos: 000000000", 100) ==
           "timestamp: 00:00:02:050, filepos: 000000000");
+
+    // 사용자 싱크 직접 입력 파서
+    CHECK(parseShiftMs(L"+500") == 500 && parseShiftMs(L"-250ms") == -250);
+    CHECK(parseShiftMs(L"+1.5s") == 1500 && parseShiftMs(L"-2초") == -2000 && parseShiftMs(L"1.25초") == 1250);
+    CHECK(parseShiftMs(L"0") == 0 && parseShiftMs(L"  -0.05s  ") == -50);
+    CHECK(!parseShiftMs(L"") && !parseShiftMs(L"abc") && !parseShiftMs(L"100000s"));
+    CHECK(!parseShiftMs(L"1.5") && !parseShiftMs(L"2.0")); // 단위 없는 소수
     auto utf16 = [](const std::wstring& w, bool be) {
         std::string s = be ? "\xFE\xFF" : "\xFF\xFE";
         for (wchar_t c : w) {
@@ -263,6 +376,8 @@ int main() {
     testParse();
     testMatch();
     testFiles();
+    testCollect();
+    testUndoRemaining();
     testAddLanguage();
     testVideoPlan();
     testSync();

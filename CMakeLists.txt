@@ -14,7 +14,7 @@ target_compile_options(core PUBLIC /utf-8 /W4 /permissive-)
 target_link_libraries(core PUBLIC normaliz)
 
 add_executable(SubtitleRenamer WIN32 src/main.cpp src/app.rc src/app.manifest)
-target_link_libraries(SubtitleRenamer PRIVATE core comctl32 shell32 ole32)
+target_link_libraries(SubtitleRenamer PRIVATE core comctl32 uxtheme shell32 ole32)
 
 enable_testing()
 add_executable(core_tests tests/core_tests.cpp)

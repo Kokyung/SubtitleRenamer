@@ -1,5 +1,6 @@
 // 회차 인식, 영상-자막 매칭, 이름 변경 로직 (UI와 무관)
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -19,6 +20,10 @@ struct Episode {
 
 enum class FileType { Other, Video, Subtitle };
 FileType classify(const fs::path& p);
+
+// 파일이면 그 파일을, 폴더면 하위 폴더까지 뒤져 영상과 자막을 모은다.
+// 순환할 수 있는 링크(심볼릭 링크, 정션) 폴더로는 들어가지 않는다.
+std::vector<fs::path> collectMedia(const fs::path& p);
 
 // 대소문자를 무시하는 경로 비교용 키
 std::wstring pathKey(const fs::path& p);
@@ -71,10 +76,18 @@ struct Op {
     bool ok = false;
     std::wstring error;
     int shiftMs = 0; // 복사할 때만 쓰인다. 복사본의 싱크를 이만큼 옮긴다.
+    // execute()가 채운다. 되돌릴 때 실행 직후와 같은 파일인지 확인하는 데 쓴다.
+    bool stamped = false;
+    uint64_t hash = 0;        // 복사본 내용의 요약값
+    size_t size = 0;          // 복사본의 크기
+    unsigned long volume = 0; // 이름을 바꾼 파일이 있는 볼륨
+    uint64_t fileId = 0;      // 이름을 바꾼 파일의 파일 번호
 };
 // 기존 파일을 절대 덮어쓰지 않는다. 서로 이름을 맞바꾸는 경우도 처리한다.
 void execute(std::vector<Op>& ops);
 // 성공했던 작업을 되돌린다. 이름 변경은 복구하고, 복사본은 원본과 같을 때만 지운다.
 std::vector<Op> undo(const std::vector<Op>& done);
+// undo() 결과에서 실패한 것만 골라, 다시 undo()에 넘길 수 있는 원래 작업으로 돌려준다.
+std::vector<Op> undoRemaining(const std::vector<Op>& done, const std::vector<Op>& results);
 
 } // namespace core

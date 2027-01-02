@@ -42,7 +42,7 @@ std::wstring stripNoise(std::wstring s) {
         std::wregex(L"[0-9]{3,4}x[0-9]{3,4}"),                          // 1920x1080
         std::wregex(L"(^|[^0-9a-z])(?:[0-9]{3,4}[pi]|[248]k)(?:[0-9]{2,3})?" POST),
         std::wregex(L"[xh][ .]?26[456]"),
-        std::wregex(L"(^|[^0-9a-z])(?:(?:8|10|12)[ -]?bits?|hi10p?|mp[34]|[0-9.]{2,6} ?fps)" POST),
+        std::wregex(L"(^|[^0-9a-z])(?:(?:8|10|12)[ -]?bits?|hi10p?|mp[234]|av1|vp9|vc-?1|bt\\.?2020|bt\\.?709|[0-9.]{2,6} ?fps)" POST),
         std::wregex(L"(^|[^0-9a-z])(?:aac|e-?ac-?3|ac-?3|ddp?\\+?|flac|dts(?:-hd)?|truehd|ma|opus)[ .]?(?:[0-9]\\.[0-9])?" POST),
         std::wregex(L"(^|[^0-9a-z])[257]\\.[01](?:ch)?" POST),
         std::wregex(L"(^|[^0-9a-z])(?:19|20)[0-9]{2}" POST),            // 연도
@@ -115,6 +115,13 @@ std::optional<Episode> parseExplicit(const std::wstring& s) {
     return std::nullopt;
 }
 
+// "Season 2/Subs/kor/01.srt"의 Subs, kor처럼 자막을 모아 두는 용도의 폴더
+bool isSubtitleFolder(const fs::path& dir) {
+    static const std::set<std::wstring> names = {L"sub", L"subs", L"subtitle", L"subtitles", L"자막", L"srt", L"smi", L"ass"};
+    const auto name = normalize(dir.filename().wstring());
+    return !name.empty() && (names.count(name) || languageSuffix(L"x." + name).size() == name.size() + 1);
+}
+
 constexpr size_t kRules = 6;
 using Weak = std::array<std::optional<int>, kRules>;
 
@@ -162,12 +169,71 @@ bool moveFile(const fs::path& a, const fs::path& b, std::wstring& err) {
     return false;
 }
 
-// 복사본이 만들어졌을 때의 내용 그대로인지 확인한다.
-bool isUntouchedCopy(const fs::path& copy, const fs::path& original, int shiftMs) {
-    std::string a, b;
-    std::wstring err;
-    if (!readFile(copy, a, err) || !readFile(original, b, err)) return false;
-    return a == (shiftMs ? shiftSubtitle(original, b, shiftMs).data : b);
+// 연 핸들로 파일 끝까지 읽는다. 크기만큼 다 읽지 못하면 실패다.
+bool readAll(HANDLE h, std::string& out) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(h, &size) || size.QuadPart < 0 || size.QuadPart > (1LL << 31)) return false;
+    out.resize(static_cast<size_t>(size.QuadPart));
+    for (size_t off = 0; off < out.size();) {
+        DWORD got = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(out.size() - off, 1 << 24));
+        if (!ReadFile(h, out.data() + off, chunk, &got, nullptr) || got == 0) return false;
+        off += got;
+    }
+    return true;
+}
+
+// 파일을 나중에 알아보기 위한 식별자(볼륨 번호 + 파일 번호). 얻지 못하면 false.
+bool fileIdentity(const fs::path& p, unsigned long& volume, uint64_t& id) {
+    const HANDLE h = CreateFileW(p.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    const bool ok = GetFileInformationByHandle(h, &info) != 0;
+    CloseHandle(h);
+    if (!ok) return false;
+    volume = info.dwVolumeSerialNumber;
+    id = static_cast<uint64_t>(info.nFileIndexHigh) << 32 | info.nFileIndexLow;
+    return id != 0; // 일부 네트워크 드라이브는 파일 번호를 주지 않는다
+}
+
+// 실행 직후의 상태를 기록한다. 복사본은 내용, 이름을 바꾼 파일은 식별자.
+void stamp(Op& o) {
+    if (o.copy) {
+        std::string data;
+        std::wstring err;
+        o.stamped = readFile(o.to, data, err);
+        o.size = data.size();
+        o.hash = hashBytes(data);
+    } else {
+        o.stamped = fileIdentity(o.to, o.volume, o.fileId);
+    }
+}
+
+// 복사본이 만들어진 뒤 그대로면 지운다. 원본이 그 뒤에 바뀌었는지는 상관없다.
+// 확인부터 삭제까지 다른 프로그램이 쓰지 못하게 연 핸들 하나로 처리한다.
+bool deleteUntouchedCopy(const Op& o, std::wstring& err) {
+    if (!o.stamped) {
+        err = L"복사본의 상태를 기록하지 못해 지우지 않았습니다.";
+        return false;
+    }
+    const HANDLE h = CreateFileW(o.to.c_str(), GENERIC_READ | DELETE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err = errorText(GetLastError());
+        return false;
+    }
+    std::string data;
+    bool ok = false;
+    if (!readAll(h, data) || data.size() != o.size || hashBytes(data) != o.hash) {
+        err = L"복사한 뒤 내용이 바뀌어 지우지 않았습니다.";
+    } else {
+        FILE_DISPOSITION_INFO del{TRUE};
+        ok = SetFileInformationByHandle(h, FileDispositionInfo, &del, sizeof(del)) != 0;
+        if (!ok) err = errorText(GetLastError());
+    }
+    CloseHandle(h);
+    return ok;
 }
 
 bool copyShifted(const fs::path& from, const fs::path& to, int shiftMs, std::wstring& err) {
@@ -181,7 +247,7 @@ bool copyShifted(const fs::path& from, const fs::path& to, int shiftMs, std::wst
     return writeNewFile(to, r.data, err);
 }
 
-// ".forced.sdh"처럼 언어가 아닌 표시로만 이루어졌으면 false
+// ".forced.sdh"처럼 언어가 아닌 표시로만 이루어졌으면 false. ".hi"는 힌디어 코드이기도 하므로 언어로 본다.
 bool hasLanguage(const std::wstring& suffix) {
     static const std::set<std::wstring> flags = {L"forced", L"sdh", L"cc", L"default"};
     for (size_t i = 0; i < suffix.size();) {
@@ -236,6 +302,28 @@ FileType classify(const fs::path& p) {
         L".srt", L".smi", L".ass", L".ssa", L".sub", L".idx", L".vtt", L".sup", L".ttml"};
     const auto ext = lower(p.extension().wstring());
     return video.count(ext) ? FileType::Video : sub.count(ext) ? FileType::Subtitle : FileType::Other;
+}
+
+std::vector<fs::path> collectMedia(const fs::path& p) {
+    std::vector<fs::path> files, dirs;
+    auto add = [&files](const fs::path& f) { if (classify(f) != FileType::Other) files.push_back(f); };
+    std::error_code ec;
+    if (fs::is_directory(p, ec)) dirs.push_back(p);
+    else if (fs::is_regular_file(p, ec)) add(p);
+    while (!dirs.empty()) {
+        const fs::path dir = std::move(dirs.back());
+        dirs.pop_back();
+        // 폴더마다 따로 열어, 읽을 수 없는 폴더가 있어도 나머지는 계속 찾는다.
+        fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
+        while (!ec && it != end) {
+            std::error_code entryError;
+            // symlink_status는 링크를 따라가지 않으므로 정션과 심볼릭 링크는 directory가 아니다.
+            if (it->symlink_status(entryError).type() == fs::file_type::directory) dirs.push_back(it->path());
+            else if (it->is_regular_file(entryError)) add(it->path());
+            it.increment(ec);
+        }
+    }
+    return files;
 }
 
 std::wstring pathKey(const fs::path& p) { return lower(p.lexically_normal().wstring()); }
@@ -295,9 +383,12 @@ std::vector<std::optional<Episode>> parseEpisodes(const std::vector<fs::path>& f
                 out[i]->season = findSeason(s);
             }
         }
-        // 이름에 시즌이 없으면 "Season 2" 같은 폴더 이름을 참고한다.
-        if (out[i] && !out[i]->season)
-            out[i]->season = findSeason(normalize(files[i].parent_path().filename().wstring()));
+        // 이름에 시즌이 없으면 "Season 2" 같은 폴더 이름을 참고한다. 자막용 하위 폴더는 건너뛰고 올라간다.
+        if (out[i] && !out[i]->season) {
+            fs::path dir = files[i].parent_path();
+            while (isSubtitleFolder(dir)) dir = dir.parent_path();
+            out[i]->season = findSeason(normalize(dir.filename().wstring()));
+        }
     }
 
     size_t best = 0;
@@ -328,7 +419,7 @@ void autoMatch(const std::vector<fs::path>& videos, std::vector<Subtitle>& subs)
     std::vector<std::set<std::wstring>> words;
     for (size_t i = 0; i < videos.size(); ++i) {
         if (ve[i]) byEpisode[{ve[i]->kind, ve[i]->number}].push_back(static_cast<int>(i));
-        byStem.emplace(lower(videos[i].stem().wstring()), static_cast<int>(i));
+        byStem.emplace(normalize(videos[i].stem().wstring()), static_cast<int>(i));
         words.push_back(titleWords(videos[i]));
     }
 
@@ -347,8 +438,12 @@ void autoMatch(const std::vector<fs::path>& videos, std::vector<Subtitle>& subs)
         };
 
         for (const auto& stem : {s.path.stem().wstring(), subPaths[i].stem().wstring()}) {
-            const auto [lo, hi] = byStem.equal_range(lower(stem));
-            for (auto it = lo; it != hi; ++it) cand.push_back(it->second);
+            const auto [lo, hi] = byStem.equal_range(normalize(stem));
+            for (auto it = lo; it != hi; ++it) {
+                const int v = it->second;
+                if (!ve[v] || !se[i] || !ve[v]->season || !se[i]->season || ve[v]->season == se[i]->season)
+                    cand.push_back(v);
+            }
             if (!cand.empty()) break;
         }
         if (cand.empty() && se[i]) {
@@ -356,15 +451,24 @@ void autoMatch(const std::vector<fs::path>& videos, std::vector<Subtitle>& subs)
             if (it != byEpisode.end())
                 for (int v : it->second)
                     if (!ve[v]->season || !se[i]->season || ve[v]->season == se[i]->season) cand.push_back(v);
-            if (se[i]->season) prefer([&](int v) { return ve[v]->season == se[i]->season; });
         }
-        if (cand.empty() && videos.size() == 1 && subs.size() == 1 &&
+        if (cand.size() > 1 && se[i] && se[i]->season)
+            prefer([&](int v) { return ve[v] && ve[v]->season == se[i]->season; });
+        // 시즌을 둘 다 알고 서로 다르면 하나씩만 있어도 짝짓지 않는다.
+        const bool seasonConflict = se[i] && ve[0] && se[i]->season && ve[0]->season && se[i]->season != ve[0]->season;
+        if (cand.empty() && videos.size() == 1 && subs.size() == 1 && !seasonConflict &&
             !(se[i] && se[i]->isExplicit && ve[0] && ve[0]->isExplicit))
             cand.push_back(0); // 영화처럼 하나씩만 있는 경우
 
         if (cand.size() > 1) {
             const auto dir = pathKey(s.path.parent_path());
             prefer([&](int v) { return pathKey(videos[v].parent_path()) == dir; });
+        }
+        if (cand.size() > 1) {
+            // 영상 폴더 바로 아래의 하위 폴더(예: Show/Subs/01.srt)에 자막이 있는 경우
+            const auto parentDir = pathKey(s.path.parent_path().parent_path());
+            if (!parentDir.empty())
+                prefer([&](int v) { return pathKey(videos[v].parent_path()) == parentDir; });
         }
         if (cand.size() > 1) {
             const auto mine = titleWords(subPaths[i]);
@@ -483,6 +587,7 @@ void execute(std::vector<Op>& ops) {
     for (const auto& p : parked) {
         auto& o = ops[p.op];
         o.ok = moveFile(p.temp, o.to, o.error);
+        if (o.ok) stamp(o);
         if (std::wstring e; !o.ok && !moveFile(p.temp, o.from, e))
             o.error += L" (파일이 임시 이름으로 남아 있습니다: " + p.temp.wstring() + L")";
     }
@@ -496,6 +601,7 @@ void execute(std::vector<Op>& ops) {
         } else {
             o.ok = moveFile(o.from, o.to, o.error);
         }
+        if (o.ok) stamp(o);
     }
 }
 
@@ -505,17 +611,33 @@ std::vector<Op> undo(const std::vector<Op>& done) {
         if (!o.ok) continue;
         Op r{o.to, o.from, o.copy, false, L"", o.shiftMs};
         if (!o.copy) {
-            moves.push_back(r);
+            // 같은 이름에 다른 파일이 들어와 있으면 그 파일의 이름을 바꾸지 않는다.
+            // 같은 파일이면 내용을 고쳤더라도 이름만 되돌리므로 잃는 것이 없다.
+            unsigned long volume = 0;
+            uint64_t id = 0;
+            if (o.stamped && fileIdentity(o.to, volume, id) && (volume != o.volume || id != o.fileId)) {
+                r.error = L"이름을 바꾼 뒤 다른 파일로 바뀌어 되돌리지 않았습니다.";
+                result.push_back(r);
+            } else {
+                moves.push_back(r);
+            }
             continue;
         }
-        if (!isUntouchedCopy(o.to, o.from, o.shiftMs)) r.error = L"복사한 뒤 내용이 바뀌어 지우지 않았습니다.";
-        else if (DeleteFileW(o.to.c_str())) r.ok = true;
-        else r.error = errorText(GetLastError());
+        r.ok = deleteUntouchedCopy(o, r.error);
         result.push_back(r);
     }
     execute(moves);
     result.insert(result.end(), moves.begin(), moves.end());
     return result;
+}
+
+std::vector<Op> undoRemaining(const std::vector<Op>& done, const std::vector<Op>& results) {
+    std::vector<Op> left;
+    for (const auto& o : done)
+        if (o.ok && std::any_of(results.begin(), results.end(),
+                                [&](auto& x) { return !x.ok && x.from == o.to && x.to == o.from; }))
+            left.push_back(o);
+    return left;
 }
 
 } // namespace core
